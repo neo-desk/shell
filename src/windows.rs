@@ -371,6 +371,13 @@ impl<B: Backend> Manager<B> {
         None
     }
 
+    /// The name of the app whose window has the keyboard, if it is one
+    /// of the windows seen while tiling.
+    pub fn focused_app(&self) -> Option<String> {
+        let id = self.backend.focused()?;
+        self.seen.iter().find(|w| w.id == id).map(|w| w.app.clone())
+    }
+
     #[cfg(test)]
     pub fn order(&self) -> &[u32] {
         &self.order
@@ -484,10 +491,13 @@ fn written(path: &std::path::Path) -> Option<std::time::SystemTime> {
 /// its own so that an app slow to answer holds up nothing else. The
 /// settings are read again whenever Settings writes them, `actions` are
 /// what the keys ask for, and `turned` is told when tiling goes on or off.
-pub fn run(actions: Receiver<Action>, turned: impl Fn(bool)) {
+/// While windows are tiled, `focused` is told the name of the app whose
+/// window takes the keyboard, each time that changes.
+pub fn run(actions: Receiver<Action>, turned: impl Fn(bool), focused: impl Fn(String)) {
     let mut manager = Manager::new(System, Windowing::load()).keeping(neo_desktop::config_dir().join("windowing.before"));
     let mut read = written(&Windowing::path());
     let (mut said, mut on): (Option<Status>, Option<bool>) = (None, None);
+    let mut front: Option<String> = None;
     loop {
         match actions.recv_timeout(if manager.tiling() { LOOK } else { IDLE }) {
             // A key that changed the settings: kept, so Settings shows the same.
@@ -521,6 +531,10 @@ pub fn run(actions: Receiver<Action>, turned: impl Fn(bool)) {
         if on != Some(tiling) {
             on = Some(tiling);
             turned(tiling);
+        }
+        if tiling && let Some(app) = manager.focused_app().filter(|app| front.as_ref() != Some(app)) {
+            front = Some(app.clone());
+            focused(app);
         }
     }
 }

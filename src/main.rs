@@ -17,8 +17,10 @@ use std::time::{Duration, Instant};
 use global_hotkey::hotkey::{Code, HotKey, Modifiers as HotMods};
 use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
 use neo::prelude::*;
-use neo::{Cx, DrawCx, Event, EventCx, Image, Limits, Point, Proxy, Rect, Size, Status, Widget, WindowGeometry};
+use neo::{Cx, DrawCx, Event, EventCx, Image, KeyEvent, Limits, Point, Proxy, Rect, Size, Status, Widget, WindowGeometry};
 use neo_desktop::Desktop;
+use neo_desktop::control::{Args, Commands, Control};
+use serde_json::json;
 use neo_desktop::notify::{Inbox, Notification};
 
 mod reminders;
@@ -54,6 +56,8 @@ struct Card {
 
 struct Shell {
     desktop: Desktop,
+    /// Its commands, and the keys, rules and hooks of the settings files.
+    control: Control<Msg>,
     cards: Vec<Card>,
     next_id: u64,
     /// The time the cards are drawn for.
@@ -93,6 +97,34 @@ enum Msg {
     Poll,
     /// Tiling has been turned on, or off.
     Tiling(bool),
+    /// Something asked of the tiling by name, as its keys ask.
+    Tile(windows::Action),
+    /// The window of the app of this name has taken the keyboard.
+    Focused(String),
+}
+
+/// What NeoShell can be asked to do by name: from a key in its settings
+/// file, a hook, or `neo run shell.…`.
+fn commands() -> Commands<Msg> {
+    use windows::Action::*;
+    let tile = |action| move || Msg::Tile(action);
+    Commands::new("neo-shell", "shell")
+        .with("notify", "TITLE [BODY]", "Shows a notification with TITLE, and BODY under it if given.", |a| Ok(Msg::Notify(Notification::new(a.text(0)?, a.optional(1, Args::text)?.unwrap_or_default()), None)))
+        .add("tiling.focus-next", "Gives the keyboard to the next tiled window.", tile(FocusNext))
+        .add("tiling.focus-previous", "Gives the keyboard to the tiled window before.", tile(FocusPrevious))
+        .add("tiling.make-main", "Makes the window that has the keyboard the main one; if it is, the next one.", tile(Promote))
+        .add("tiling.grow", "Gives the main windows more of the screen.", tile(Grow))
+        .add("tiling.shrink", "Gives the main windows less of the screen.", tile(Shrink))
+        .add("tiling.more-main", "Makes one more window a main one.", tile(MoreMasters))
+        .add("tiling.fewer-main", "Makes one fewer window a main one.", tile(FewerMasters))
+        .add("tiling.next-layout", "Changes to the next layout.", tile(NextLayout))
+        .add("tiling.float", "Lets the window that has the keyboard float, or tiles it again.", tile(ToggleFloat))
+        .add("tiling.retile", "Puts every tiled window back where its layout says.", tile(Retile))
+        .event("notified", "title, body, path", "A notification was shown; path is the file it is about, if any.")
+        .event("reminded", "title, body, path", "A notification put aside was shown again, its time having come.")
+        .event("put-aside", "title, seconds", "A notification was put aside, to be shown again in so many seconds.")
+        .event("tiling", "on", "Tiling was turned on, or off.")
+        .event("focused", "app", "The window of another app took the keyboard, while windows are tiled.")
 }
 
 /// Holds a card `by` pixels to the right of its place, at its full width.
@@ -140,13 +172,14 @@ impl Shell {
     fn new() -> Self {
         // Tests and snapshots keep clear of the reminders that are really set.
         let kept_in = (!cfg!(test)).then(reminders::file);
-        Self { desktop: Desktop::load(), cards: vec![], next_id: 1, now: Instant::now(), screen: Rect::ZERO, reminders: vec![], kept_in, proxy: None, hotkeys: None, tiling_keys: false, tiling: None }
+        Self { desktop: Desktop::load(), control: Control::new(commands()), cards: vec![], next_id: 1, now: Instant::now(), screen: Rect::ZERO, reminders: vec![], kept_in, proxy: None, hotkeys: None, tiling_keys: false, tiling: None }
     }
 
     /// Puts a card aside, to be shown again `later` after `wall`.
     fn remind(&mut self, id: u64, later: Later, wall: u64, now: Instant) {
         let Some(c) = self.cards.iter_mut().find(|c| c.id == id && c.leaving.is_none()) else { return };
         c.choosing = false;
+        self.control.emit("put-aside", json!({ "title": c.note.title, "seconds": later.seconds() }));
         self.reminders.push(Reminder { due: wall + later.seconds(), note: c.note.clone() });
         self.keep();
         self.dismiss(id, now);
@@ -192,9 +225,16 @@ impl Shell {
         let (to, actions) = std::sync::mpsc::channel();
         self.tiling = Some(to.clone());
         std::thread::spawn(move || {
-            windows::run(actions, move |on| {
-                proxy.send(Msg::Tiling(on));
-            });
+            let to_app = proxy.clone();
+            windows::run(
+                actions,
+                move |on| {
+                    proxy.send(Msg::Tiling(on));
+                },
+                move |app| {
+                    to_app.send(Msg::Focused(app));
+                },
+            );
         });
         // Global keys are the window manager's own to bind on Linux.
         if cfg!(all(unix, not(target_os = "macos"))) {
@@ -236,6 +276,8 @@ impl Shell {
     }
 
     fn show(&mut self, note: Notification, pixels: Option<Pixels>, reminder: bool, now: Instant) {
+        let path = note.open.as_ref().or(note.reveal.as_ref()).map(|p| p.display().to_string());
+        self.control.emit(if reminder { "reminded" } else { "notified" }, json!({ "title": note.title, "body": note.body, "path": path }));
         let picture = pixels.map(|(w, h, rgba)| Image::new(w, h, rgba));
         self.cards.push(Card { id: self.next_id, note, picture, born: now, leaving: None, choosing: false, reminder });
         self.next_id += 1;
@@ -353,6 +395,7 @@ impl App for Shell {
     }
 
     fn start(&mut self, proxy: Proxy<Msg>) {
+        self.control.start(proxy.clone());
         self.proxy = Some(proxy.clone());
         // Those set before, with any whose time came while this was not running.
         if let Some(path) = &self.kept_in {
@@ -376,6 +419,10 @@ impl App for Shell {
             self.start_tiling();
             std::thread::spawn(scroll::run);
         }
+    }
+
+    fn on_key(&self, k: &KeyEvent) -> Option<Msg> {
+        self.control.on_key(k, None)
     }
 
     fn subscriptions(&self) -> Vec<Subscription<Msg>> {
@@ -428,8 +475,18 @@ impl App for Shell {
             Msg::Geometry(g) => self.screen = g.screen,
             Msg::Poll => {
                 self.desktop.poll();
+                self.control.poll();
             }
-            Msg::Tiling(on) => self.bind_tiling_keys(on),
+            Msg::Tiling(on) => {
+                self.control.emit("tiling", json!({ "on": on }));
+                self.bind_tiling_keys(on);
+            }
+            Msg::Tile(action) => {
+                if let Some(to) = &self.tiling {
+                    let _ = to.send(action);
+                }
+            }
+            Msg::Focused(app) => self.control.emit("focused", json!({ "app": app })),
         }
     }
 
@@ -549,6 +606,31 @@ mod tests {
 
     fn note(title: &str) -> Notification {
         Notification::new(title, "body")
+    }
+
+    #[test]
+    fn every_command_that_takes_nothing_can_be_run() {
+        let all = commands();
+        for info in all.commands().filter(|i| i.args.is_empty()) {
+            assert!(all.resolve(&neo_desktop::control::Invocation::new(&info.name)).is_ok(), "{}", info.name);
+        }
+    }
+
+    #[test]
+    fn a_command_shows_a_notification_with_or_without_a_body() {
+        let mut run = neo_desktop::control::Invocation::new("shell.notify");
+        run.args = vec![json!("Backup finished"), json!("12 files")];
+        let Ok(Msg::Notify(note, None)) = commands().resolve(&run) else { panic!("not a notification") };
+        assert_eq!((note.title.as_str(), note.body.as_str()), ("Backup finished", "12 files"));
+        run.args.pop();
+        let Ok(Msg::Notify(note, None)) = commands().resolve(&run) else { panic!("not a notification") };
+        assert_eq!(note.body, "");
+        run.args.clear();
+        assert!(commands().resolve(&run).is_err(), "a notification needs a title");
+        // Run, it shows as any other does.
+        let (mut s, _) = shell();
+        s.update(commands().resolve(&neo_desktop::control::Invocation { name: "shell.notify".into(), args: vec![json!("One")] }).unwrap());
+        assert_eq!(s.cards.len(), 1);
     }
 
     #[test]
