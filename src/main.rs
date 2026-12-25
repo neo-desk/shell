@@ -15,6 +15,9 @@
 //! or out, and whether its time is up, are worked out from that and the
 //! time, so frames are drawn only while a card moves.
 
+// Release builds on Windows open no console window.
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
 use std::cell::Cell;
 use std::path::PathBuf;
 use std::sync::mpsc::Sender;
@@ -589,7 +592,7 @@ impl Reactive for Shell {
         let shared = Shared::with(&io, desktop, commands(), frp::Event::never());
         let look = shared.desktop.map(Look::of);
         let proxy = io.started.map(Some).hold(None);
-        let window = WindowSettings { size: size(notes.cards.len()), min_size: None, resizable: false, app_id: Some("org.neo.Shell".into()), ..Default::default() };
+        let window = WindowSettings { size: size(notes.cards.len()), min_size: None, resizable: false, app_id: Some("org.neo.Shell".into()), skip_taskbar: true, ..Default::default() };
 
         // What happens to the notifications, each with its moment, folded
         // into the notes; and what each did, worked out from the notes
@@ -680,6 +683,15 @@ impl Reactive for Shell {
                 false
             });
             io.started.listen(|_| drop(std::thread::spawn(scroll::run))).forever();
+            // What is on this computer's disks, by name: kept up to date
+            // from here, since NeoShell runs from when the computer starts,
+            // for NeoDisk, Apollo and whatever else wants to know. Not on
+            // macOS, which would ask about each folder of the user's on
+            // behalf of an app they are not looking at; there an index is
+            // made when NeoDisk or Apollo wants one.
+            if !cfg!(target_os = "macos") {
+                io.started.listen(|_| drop(std::thread::spawn(neo_index::keep::run))).forever();
+            }
         }
         tiling.on(&tiling_on, |t, on| {
             t.bind(on);
