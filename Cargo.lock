@@ -1641,7 +1641,7 @@ dependencies = [
 [[package]]
 name = "neo"
 version = "0.1.9"
-source = "git+https://github.com/neo-desk/toolkit?rev=4a33d39763d39d103bce6e85c0d945ef034ada86#4a33d39763d39d103bce6e85c0d945ef034ada86"
+source = "git+https://github.com/neo-desk/toolkit?rev=f986f398d90fb5853f09b21092e0f2d0bc09f9bc#f986f398d90fb5853f09b21092e0f2d0bc09f9bc"
 dependencies = [
  "armature",
  "armature-render",
@@ -1651,7 +1651,7 @@ dependencies = [
 [[package]]
 name = "neo-desktop"
 version = "0.1.9"
-source = "git+https://github.com/neo-desk/toolkit?rev=4a33d39763d39d103bce6e85c0d945ef034ada86#4a33d39763d39d103bce6e85c0d945ef034ada86"
+source = "git+https://github.com/neo-desk/toolkit?rev=f986f398d90fb5853f09b21092e0f2d0bc09f9bc#f986f398d90fb5853f09b21092e0f2d0bc09f9bc"
 dependencies = [
  "chrono",
  "flate2",
@@ -1669,7 +1669,7 @@ dependencies = [
 [[package]]
 name = "neo-index"
 version = "0.1.9"
-source = "git+https://github.com/neo-desk/toolkit?rev=4a33d39763d39d103bce6e85c0d945ef034ada86#4a33d39763d39d103bce6e85c0d945ef034ada86"
+source = "git+https://github.com/neo-desk/toolkit?rev=f986f398d90fb5853f09b21092e0f2d0bc09f9bc#f986f398d90fb5853f09b21092e0f2d0bc09f9bc"
 dependencies = [
  "libc",
  "neo-desktop",
@@ -1694,7 +1694,7 @@ dependencies = [
 [[package]]
 name = "neo-theme"
 version = "0.1.9"
-source = "git+https://github.com/neo-desk/toolkit?rev=4a33d39763d39d103bce6e85c0d945ef034ada86#4a33d39763d39d103bce6e85c0d945ef034ada86"
+source = "git+https://github.com/neo-desk/toolkit?rev=f986f398d90fb5853f09b21092e0f2d0bc09f9bc#f986f398d90fb5853f09b21092e0f2d0bc09f9bc"
 dependencies = [
  "armature-render",
 ]
@@ -1702,7 +1702,7 @@ dependencies = [
 [[package]]
 name = "neo-xtask"
 version = "0.1.9"
-source = "git+https://github.com/neo-desk/toolkit?rev=4a33d39763d39d103bce6e85c0d945ef034ada86#4a33d39763d39d103bce6e85c0d945ef034ada86"
+source = "git+https://github.com/neo-desk/toolkit?rev=f986f398d90fb5853f09b21092e0f2d0bc09f9bc#f986f398d90fb5853f09b21092e0f2d0bc09f9bc"
 dependencies = [
  "armature-render",
  "neo-desktop",
