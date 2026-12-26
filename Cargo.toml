@@ -19,6 +19,10 @@ serde_json = "1.0.151"
 # For a test to tell the running app where its window is, as the window does.
 armature.workspace = true
 
+# Notifications from other apps, on the session bus: the zbus Armature uses.
+[target.'cfg(all(unix, not(target_os = "macos")))'.dependencies]
+zbus = { version = "5", default-features = false, features = ["async-io", "blocking-api"] }
+
 [build-dependencies]
 cc = "1"
 
@@ -27,7 +31,7 @@ resolver = "3"
 members = ["xtask"]
 
 [workspace.package]
-version = "0.1.4"
+version = "0.1.5"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/neo-desk/shell"
@@ -36,11 +40,11 @@ repository = "https://github.com/neo-desk/shell"
 # once the toolkit has one).
 # To work on both side by side, see `.cargo/local.toml.example`.
 [workspace.dependencies]
-neo = { git = "https://github.com/neo-desk/toolkit", rev = "e5abfe1f9e9a0578f109468967ab2f2ee8613a8c" }
-neo-theme = { git = "https://github.com/neo-desk/toolkit", rev = "e5abfe1f9e9a0578f109468967ab2f2ee8613a8c" }
-neo-desktop = { git = "https://github.com/neo-desk/toolkit", rev = "e5abfe1f9e9a0578f109468967ab2f2ee8613a8c" }
-neo-term = { git = "https://github.com/neo-desk/toolkit", rev = "e5abfe1f9e9a0578f109468967ab2f2ee8613a8c" }
-neo-xtask = { git = "https://github.com/neo-desk/toolkit", rev = "e5abfe1f9e9a0578f109468967ab2f2ee8613a8c" }
-neo-index = { git = "https://github.com/neo-desk/toolkit", rev = "e5abfe1f9e9a0578f109468967ab2f2ee8613a8c" }
-armature-render = { git = "https://github.com/mcdearman/armature", rev = "5b5d5ddea4a24aaa680a7d40f41d91f6858bd95b" }
-armature = { git = "https://github.com/mcdearman/armature", rev = "5b5d5ddea4a24aaa680a7d40f41d91f6858bd95b" }
+neo = { git = "https://github.com/neo-desk/toolkit", rev = "b6364b12a82cc3cc130026dd4d13033a54b6bae7" }
+neo-theme = { git = "https://github.com/neo-desk/toolkit", rev = "b6364b12a82cc3cc130026dd4d13033a54b6bae7" }
+neo-desktop = { git = "https://github.com/neo-desk/toolkit", rev = "b6364b12a82cc3cc130026dd4d13033a54b6bae7" }
+neo-term = { git = "https://github.com/neo-desk/toolkit", rev = "b6364b12a82cc3cc130026dd4d13033a54b6bae7" }
+neo-xtask = { git = "https://github.com/neo-desk/toolkit", rev = "b6364b12a82cc3cc130026dd4d13033a54b6bae7" }
+neo-index = { git = "https://github.com/neo-desk/toolkit", rev = "b6364b12a82cc3cc130026dd4d13033a54b6bae7" }
+armature-render = { git = "https://github.com/mcdearman/armature", rev = "720edff295863653667e0eab42b624fd60949c97" }
+armature = { git = "https://github.com/mcdearman/armature", rev = "720edff295863653667e0eab42b624fd60949c97" }
