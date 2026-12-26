@@ -176,7 +176,7 @@ impl Change {
             Msg::Bus(freedesktop::Heard::Close(id)) => Change::Withdraw(id),
             Msg::Act(id, key) => Change::Act(id, key),
             Msg::Tick => Change::Wake { pictures },
-            Msg::Tiling(_) | Msg::Tile(_) | Msg::Focused(_) => return None,
+            Msg::Tiling(_) | Msg::Tile(_) | Msg::Focused(_) | Msg::Restart => return None,
         })
     }
 }
@@ -299,6 +299,13 @@ impl Notes {
         }
         n.cards.retain(|c| c.leaving.is_none_or(|l| t - l < look.out()));
         n
+    }
+
+    /// What a restart waits for at `t`, if anything: it would lose a card
+    /// on screen, unseen or unanswered, so it waits until every card has
+    /// gone or started to leave. It reads after "restarts once".
+    fn restart_hold(&self, t: Time, look: Look) -> Option<&'static str> {
+        self.settled(t, look).cards.iter().any(|c| c.leaving.is_none()).then_some("the notifications on screen have gone")
     }
 
     /// What to tell apps on the bus of their cards whose time was up by
@@ -498,6 +505,9 @@ enum Msg {
     Tile(windows::Action),
     /// The window of the app of this name has taken the keyboard.
     Focused(String),
+    /// Start again on the version installed, as NeoToolbox's Restart
+    /// button asks: once no card is on screen.
+    Restart,
 }
 
 /// What NeoShell can be asked to do by name: from a key in its settings
@@ -517,6 +527,7 @@ fn commands() -> Commands<Msg> {
         .add("tiling.next-layout", "Changes to the next layout.", tile(NextLayout))
         .add("tiling.float", "Lets the window that has the keyboard float, or tiles it again.", tile(ToggleFloat))
         .add("tiling.retile", "Puts every tiled window back where its layout says.", tile(Retile))
+        .restart(|| Msg::Restart)
         .event("notified", "title, body, path", "A notification was shown; path is the file it is about, if any.")
         .event("reminded", "title, body, path", "A notification put aside was shown again, its time having come.")
         .event("put-aside", "title, seconds", "A notification was put aside, to be shown again in so many seconds.")
@@ -747,6 +758,28 @@ impl Reactive for Shell {
         let happened = steps.snapshot(&notes, |s, n| n.after(&s).1);
         let late = context.zip(&notes, |(t, _, look), n| !n.expired(t, look).is_empty());
         shared.poll.gate(&late).listen(move |()| expired.send(Change::Expire)).forever();
+
+        // A restart waits while a card is on screen, whoever asks for it:
+        // NeoToolbox, the settings, or restarting after an update. Worked
+        // out again on each change and as time passes, for a card leaves
+        // with no change to say so.
+        {
+            let (notes, context) = (notes.clone(), context.clone());
+            steps
+                .map(|_| ())
+                .merge(&shared.poll)
+                .listen(move |()| {
+                    let (t, _, look) = context.sample();
+                    neo_desktop::update::hold_restart(notes.sample().restart_hold(t, look));
+                })
+                .forever();
+        }
+        io.ui
+            .filter_map(|m| matches!(m, Msg::Restart).then_some(()))
+            .listen(|()| {
+                neo_desktop::update::restart_when_free();
+            })
+            .forever();
 
         // Said, for `neo watch` and hooks.
         let control = shared.control.clone();
@@ -1098,6 +1131,33 @@ mod tests {
     fn cards(h: &ReactiveHarness<Shell>) -> Vec<Card> {
         let r = h.app().handle();
         r.notes.sample().settled(frp::now(), r.look.sample()).cards
+    }
+
+    /// NeoToolbox's Restart button runs this.
+    #[test]
+    fn can_be_restarted_from_neo_toolbox() {
+        let run = neo_desktop::control::Invocation::new("shell.updates.restart");
+        assert!(matches!(commands().resolve(&run), Ok(Msg::Restart)));
+    }
+
+    /// A restart, from NeoToolbox, the settings or "auto restart on update"
+    /// alike, would lose a card on screen, unseen or unanswered: it waits
+    /// while one is up. What it waits for reads after "restarts once".
+    #[test]
+    fn a_restart_waits_while_a_notification_is_on_screen() {
+        const WAITS: Option<&str> = Some("the notifications on screen have gone");
+        let n = Notes::default();
+        assert_eq!(n.restart_hold(T0, LOOK), None, "nothing on screen");
+        let n = add(&n, note("One"), T0, LOOK);
+        assert_eq!(n.restart_hold(T0 + 1.0, LOOK), WAITS);
+        assert_eq!(n.restart_hold(T0 + 5.0, LOOK), None, "its time is up and it is leaving, with no step to say so");
+        let id = n.cards[0].id;
+        let asked = after(&n, Change::Choose(id), T0 + 1.0, LOOK);
+        assert_eq!(asked.restart_hold(T0 + 60.0, LOOK), WAITS, "it stays while asked when to show it again");
+        let put_aside = after(&asked, Change::PutAside(id, Later::Hour), T0 + 2.0, LOOK);
+        assert_eq!(put_aside.restart_hold(T0 + 2.0, LOOK), None, "put aside, it is kept in a file");
+        let dismissed = after(&n, Change::Dismiss(id), T0 + 1.0, LOOK);
+        assert_eq!(dismissed.restart_hold(T0 + 1.0, LOOK), None, "put away");
     }
 
     #[test]
