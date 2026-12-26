@@ -2,7 +2,9 @@
 //!
 //! On a Neo session on Linux this is where the shell will grow: the panel,
 //! the dock and the rest. For now it does one job everywhere, which is to
-//! show notifications from other Neo apps. They appear at the top right,
+//! show notifications: from other Neo apps, and on Linux from any app
+//! through the freedesktop.org service, where no other desktop is already
+//! showing them (see [`freedesktop`]). They appear at the top right,
 //! stay for the time set in Settings, and go again. With motion reduced
 //! in Settings they appear and vanish without sliding. One can be put aside
 //! to be shown again later: in ten minutes, an hour, or tomorrow.
@@ -20,12 +22,12 @@
 
 use std::cell::Cell;
 use std::path::PathBuf;
-use std::sync::mpsc::Sender;
+use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::Duration;
 
 use global_hotkey::hotkey::{Code, HotKey, Modifiers as HotMods};
 use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
-use neo::frp::{self, Behavior, Mut, Sample, Time};
+use neo::frp::{self, Behavior, Mut, Sample, Sink, Time};
 use neo::prelude::*;
 use neo::{Cx, DrawCx, Event, EventCx, Image, Inputs, KeyEvent, Limits, Outputs, Point, Proxy, Reactive, Rect, Size, Status, Widget};
 use neo_desktop::Desktop;
@@ -34,9 +36,11 @@ use neo_desktop::notify::{Inbox, Notification};
 use neo_desktop::reactive::Shared;
 use serde_json::json;
 
+mod freedesktop;
 mod reminders;
 mod scroll;
 mod windows;
+use freedesktop::{Back, Closed};
 use reminders::{Later, Reminder};
 
 const CARD_W: f32 = 400.0;
@@ -67,6 +71,31 @@ struct Card {
     choosing: bool,
     /// Shown again after being put aside.
     reminder: bool,
+    /// From an app that is not Neo's, the number it goes by on the bus.
+    bus: Option<u32>,
+    /// What can be done from it besides putting it away, as a key and a
+    /// name, and whether clicking the card itself does something.
+    actions: Vec<(String, String)>,
+    default_action: bool,
+    /// How long it stays, if not as long as Settings says: `None` until put away.
+    lasts: Option<Option<Duration>>,
+}
+
+impl Card {
+    /// One that says `note`, put up at `t`.
+    fn of(note: Notification, t: Time) -> Self {
+        Card { id: 0, note, picture: None, born: t, leaving: None, choosing: false, reminder: false, bus: None, actions: vec![], default_action: false, lasts: None }
+    }
+
+    /// When its time is up and it starts to leave on its own, if it does.
+    fn up(&self, look: Look) -> Option<Time> {
+        let stay = match self.lasts {
+            // Time enough to be seen, besides sliding in.
+            Some(lasts) => (lasts? + SLIDE_IN).as_secs_f64(),
+            None => look.stay,
+        };
+        (self.leaving.is_none() && !self.choosing).then_some(self.born + stay)
+    }
 }
 
 /// What the desktop's settings say about cards: how long one stays, and
@@ -116,6 +145,15 @@ enum Change {
     Dismiss(u64),
     Reveal(u64),
     Open(u64),
+    /// A notification from an app on the bus, and its picture.
+    Bus(freedesktop::Incoming),
+    /// An app on the bus takes back the one of this number.
+    Withdraw(u32),
+    /// One of a card's actions was chosen, by its key.
+    Act(u64, String),
+    /// Nothing but time: a card from the bus is gone, its time up, and
+    /// the app that sent it is to hear so.
+    Expire,
     /// Time has passed: those put aside whose time has come are shown,
     /// once their pictures are read off the main thread if `pictures`.
     Wake { pictures: bool },
@@ -134,6 +172,9 @@ impl Change {
             Msg::Dismiss(id) => Change::Dismiss(id),
             Msg::Reveal(id) => Change::Reveal(id),
             Msg::Open(id) => Change::Open(id),
+            Msg::Bus(freedesktop::Heard::Notify(incoming)) => Change::Bus(incoming),
+            Msg::Bus(freedesktop::Heard::Close(id)) => Change::Withdraw(id),
+            Msg::Act(id, key) => Change::Act(id, key),
             Msg::Tick => Change::Wake { pictures },
             Msg::Tiling(_) | Msg::Tile(_) | Msg::Focused(_) => return None,
         })
@@ -164,6 +205,8 @@ struct Happened {
     to_read: Vec<Notification>,
     reveal: Option<PathBuf>,
     open: Option<PathBuf>,
+    /// What to tell the apps on the bus.
+    told: Vec<Back>,
 }
 
 /// The cards as they are at a moment: each with how far it sits to the
@@ -182,7 +225,11 @@ impl Notes {
     fn after(&self, step: &Step) -> (Notes, Happened) {
         let (t, look) = (step.t, step.look);
         let mut n = self.settled(t, look);
-        let mut h = Happened::default();
+        let mut h = Happened { told: self.expired(t, look), ..Default::default() };
+        if let Change::Bus(i) = &step.change {
+            // Replaced as its time came: it is not over for the app.
+            h.told.retain(|b| *b != Back::Closed(i.id, Closed::Expired));
+        }
         match &step.change {
             Change::Show(note, picture, reminder) => n.show(note.clone(), picture.clone(), *reminder, t, &mut h),
             Change::Choose(id) => {
@@ -199,20 +246,33 @@ impl Notes {
                     h.put_aside = Some((note.title.clone(), later.seconds()));
                     n.reminders.push(Reminder { due: step.wall + later.seconds(), note });
                     h.kept = true;
-                    n.dismiss(*id, t);
+                    n.dismiss(*id, t, &mut h);
                 }
             }
-            Change::Dismiss(id) => n.dismiss(*id, t),
+            Change::Dismiss(id) => n.dismiss(*id, t, &mut h),
             Change::Reveal(id) => {
                 h.reveal = n.cards.iter().find(|c| c.id == *id).and_then(|c| c.note.reveal.clone());
-                n.dismiss(*id, t);
+                n.dismiss(*id, t, &mut h);
             }
             Change::Open(id) => {
                 if let Some(path) = n.cards.iter().find(|c| c.id == *id).and_then(|c| c.note.open.clone()) {
                     h.open = Some(path);
-                    n.dismiss(*id, t);
+                    n.dismiss(*id, t, &mut h);
                 }
             }
+            Change::Bus(incoming) => n.from_bus(incoming.clone(), t, &mut h),
+            Change::Withdraw(bus) => {
+                if let Some(i) = n.cards.iter().position(|c| c.bus == Some(*bus) && c.leaving.is_none()) {
+                    n.leave(i, Closed::Asked, t, &mut h);
+                }
+            }
+            Change::Act(id, key) => {
+                if let Some(bus) = n.live(*id).and_then(|c| c.bus) {
+                    h.told.push(Back::Action(bus, key.clone()));
+                }
+                n.dismiss(*id, t, &mut h);
+            }
+            Change::Expire => {}
             Change::Wake { pictures } => {
                 let due = n.due(step.wall);
                 h.kept = !due.is_empty();
@@ -233,12 +293,18 @@ impl Notes {
     fn settled(&self, t: Time, look: Look) -> Notes {
         let mut n = self.clone();
         for c in &mut n.cards {
-            if c.leaving.is_none() && !c.choosing && t - c.born >= look.stay {
-                c.leaving = Some(c.born + look.stay);
+            if let Some(up) = c.up(look).filter(|up| *up <= t) {
+                c.leaving = Some(up);
             }
         }
         n.cards.retain(|c| c.leaving.is_none_or(|l| t - l < look.out()));
         n
+    }
+
+    /// What to tell apps on the bus of their cards whose time was up by
+    /// `t`, which these notes do not yet say are leaving.
+    fn expired(&self, t: Time, look: Look) -> Vec<Back> {
+        self.cards.iter().filter(|c| c.up(look).is_some_and(|up| up <= t)).filter_map(|c| c.bus).map(|id| Back::Closed(id, Closed::Expired)).collect()
     }
 
     /// A card that is not leaving.
@@ -247,19 +313,52 @@ impl Notes {
     }
 
     fn show(&mut self, note: Notification, picture: Option<Image>, reminder: bool, t: Time, h: &mut Happened) {
-        h.shown.push((note.clone(), reminder));
-        self.cards.push(Card { id: self.next_id, note, picture, born: t, leaving: None, choosing: false, reminder });
+        self.put(Card { picture, reminder, ..Card::of(note, t) }, h);
+    }
+
+    /// Puts a card up, giving it its number.
+    fn put(&mut self, card: Card, h: &mut Happened) {
+        let t = card.born;
+        h.shown.push((card.note.clone(), card.reminder));
+        self.cards.push(Card { id: self.next_id, ..card });
         self.next_id += 1;
         // Too many to show: the oldest that is not already going goes.
         let staying: Vec<usize> = (0..self.cards.len()).filter(|i| self.cards[*i].leaving.is_none()).collect();
         for i in staying.iter().take(staying.len().saturating_sub(MOST)) {
-            self.cards[*i].leaving = Some(t);
+            self.leave(*i, Closed::Expired, t, h);
         }
     }
 
-    fn dismiss(&mut self, id: u64, t: Time) {
-        if let Some(c) = self.live(id) {
+    /// A notification from an app on the bus: a new card, or one already
+    /// up with what it says now, in its place.
+    fn from_bus(&mut self, i: freedesktop::Incoming, t: Time, h: &mut Happened) {
+        let picture = i.pixels.filter(|(w, h, _)| *w > 0 && *h > 0).map(|(w, h, rgba)| Image::new(w, h, rgba));
+        let card = Card { picture, bus: Some(i.id), actions: i.actions, default_action: i.default_action, lasts: i.lasts, ..Card::of(i.note, t) };
+        // One on its way out comes back.
+        match self.cards.iter_mut().find(|c| c.bus == Some(i.id)) {
+            Some(up) => {
+                h.shown.push((card.note.clone(), false));
+                // It stays as long again, without sliding in again, and
+                // still asks when to be shown again if it did.
+                *up = Card { id: up.id, born: t - SLIDE_IN.as_secs_f64(), choosing: up.choosing, ..card };
+            }
+            None => self.put(card, h),
+        }
+    }
+
+    /// Starts the card at `index` leaving, and tells the app that sent
+    /// it, if it is on the bus.
+    fn leave(&mut self, index: usize, why: Closed, t: Time, h: &mut Happened) {
+        let c = &mut self.cards[index];
+        if c.leaving.is_none() {
             c.leaving = Some(t);
+            h.told.extend(c.bus.map(|id| Back::Closed(id, why)));
+        }
+    }
+
+    fn dismiss(&mut self, id: u64, t: Time, h: &mut Happened) {
+        if let Some(i) = self.cards.iter().position(|c| c.id == id) {
+            self.leave(i, Closed::Dismissed, t, h);
         }
     }
 
@@ -279,7 +378,7 @@ impl Notes {
     /// The cards as they are at `t`.
     fn shown(&self, t: Time, look: Look) -> Shown {
         let n = self.settled(t, look);
-        let next = n.cards.iter().filter(|c| c.leaving.is_none() && !c.choosing).map(|c| c.born + look.stay).min_by(f64::total_cmp);
+        let next = n.cards.iter().filter_map(|c| c.up(look)).min_by(f64::total_cmp);
         let cards = n.cards.iter().map(|c| (c.clone(), offset(c, t, look))).collect();
         Shown { cards, sliding: self.sliding(t, look), next }
     }
@@ -337,8 +436,11 @@ struct Shell {
     /// are due by. Looked at only when something happens.
     wall: Behavior<u64>,
     /// Whether to start what works on the computer itself: the tiling, and
-    /// which way scrolling turns.
+    /// which way scrolling turns; and other apps' notifications.
     services: bool,
+    /// Where to tell apps on the bus what became of their notifications,
+    /// and the end of it for what serves them.
+    back: (Sender<Back>, Receiver<Back>),
 }
 
 /// The wall clock, read when it is looked at.
@@ -385,6 +487,11 @@ enum Msg {
     Reveal(u64),
     /// Open the file a notification is about: its card was clicked.
     Open(u64),
+    /// Word from an app on the bus, which only Linux has.
+    #[cfg_attr(not(all(unix, not(target_os = "macos"))), allow(dead_code))]
+    Bus(freedesktop::Heard),
+    /// One of a card's actions was chosen, by its key.
+    Act(u64, String),
     /// Tiling has been turned on, or off.
     Tiling(bool),
     /// Something asked of the tiling by name, as its keys ask.
@@ -486,9 +593,23 @@ impl<M: 'static> Widget<M> for WakeAt<M> {
 /// Reads a notification's picture and shrinks it to thumbnail size.
 fn thumbnail(path: &std::path::Path) -> Option<Pixels> {
     let picture = image::ImageReader::open(path).ok()?.with_guessed_format().ok()?.decode().ok()?;
+    Some(small(picture))
+}
+
+/// Shrinks a picture that came as pixels, from an app on the bus, to thumbnail size.
+#[cfg_attr(not(all(unix, not(target_os = "macos"))), allow(dead_code))]
+fn shrunk(pixels: Pixels) -> Pixels {
+    let (w, h, rgba) = pixels;
+    match image::RgbaImage::from_raw(w, h, rgba) {
+        Some(picture) => small(picture.into()),
+        None => (0, 0, vec![]),
+    }
+}
+
+fn small(picture: image::DynamicImage) -> Pixels {
     let small = if picture.width().max(picture.height()) > THUMB_SIDE { picture.thumbnail(THUMB_SIDE, THUMB_SIDE) } else { picture }.into_rgba8();
     let (w, h) = small.dimensions();
-    Some((w, h, small.into_raw()))
+    (w, h, small.into_raw())
 }
 
 /// Eases a 0 to 1 progress so movement starts fast and settles.
@@ -516,7 +637,7 @@ impl Shell {
     fn new() -> Self {
         // Tests and snapshots keep clear of the reminders that are really set.
         let kept_in = (!cfg!(test)).then(reminders::file);
-        Self { desktop: Desktop::load(), notes: Notes::default(), kept_in, wall: Behavior::from_sample(Wall), services: !cfg!(test) }
+        Self { desktop: Desktop::load(), notes: Notes::default(), kept_in, wall: Behavior::from_sample(Wall), services: !cfg!(test), back: channel() }
     }
 }
 
@@ -578,12 +699,30 @@ impl Tiling {
     }
 }
 
+/// Serves notifications to apps that are not Neo's, where no one else does.
+fn serve(started: &frp::Event<Proxy<Msg>>, told: Receiver<Back>) {
+    let told = Cell::new(Some(told));
+    started
+        .listen(move |proxy| {
+            let Some(told) = told.take() else { return };
+            #[cfg(all(unix, not(target_os = "macos")))]
+            std::thread::spawn(move || {
+                if let Err(e) = freedesktop::serve(move |heard| proxy.send(Msg::Bus(heard)), told) {
+                    eprintln!("neo-shell: not showing other apps' notifications: {e}");
+                }
+            });
+            #[cfg(not(all(unix, not(target_os = "macos"))))]
+            let _ = (proxy, told);
+        })
+        .forever();
+}
+
 impl Reactive for Shell {
     type Message = Msg;
     type Handle = Running;
 
     fn build(self, io: Inputs<Msg>) -> (Outputs<Msg>, Running) {
-        let Shell { desktop, mut notes, kept_in, wall, services } = self;
+        let Shell { desktop, mut notes, kept_in, wall, services, back: (back, told) } = self;
         // Those set before, with any whose time came while this was not
         // running: they are shown as it starts.
         if let Some(path) = &kept_in {
@@ -594,14 +733,20 @@ impl Reactive for Shell {
         let proxy = io.started.map(Some).hold(None);
         let window = WindowSettings { size: size(notes.cards.len()), min_size: None, resizable: false, app_id: Some("org.neo.Shell".into()), skip_taskbar: true, ..Default::default() };
 
+        // A card's time comes with no event to say so, which only an app on
+        // the bus waits to hear of: see below.
+        let expired = Sink::<Change>::new();
+
         // What happens to the notifications, each with its moment, folded
         // into the notes; and what each did, worked out from the notes
         // just before it.
-        let changes = io.ui.snapshot(&proxy, |m, p| Change::of(m, p.is_some())).filter_map(|c| c).merge(&io.started.map(|_| Change::Wake { pictures: true }));
+        let changes = io.ui.snapshot(&proxy, |m, p| Change::of(m, p.is_some())).filter_map(|c| c).merge(&io.started.map(|_| Change::Wake { pictures: true })).merge(&expired.event());
         let context = io.time.zip(&wall, |t, w| (t, w)).zip(&look, |(t, w), look| (t, w, look));
         let steps = changes.snapshot(&context, |change, (t, wall, look)| Step { change, t, wall, look });
         let notes = steps.fold(notes, |n, s| n.after(&s).0);
         let happened = steps.snapshot(&notes, |s, n| n.after(&s).1);
+        let late = context.zip(&notes, |(t, _, look), n| !n.expired(t, look).is_empty());
+        shared.poll.gate(&late).listen(move |()| expired.send(Change::Expire)).forever();
 
         // Said, for `neo watch` and hooks.
         let control = shared.control.clone();
@@ -658,7 +803,20 @@ impl Reactive for Shell {
             })
             .forever();
 
-        // Notifications from other apps, read as it starts.
+        happened
+            .listen(move |h| {
+                for word in h.told {
+                    let _ = back.send(word);
+                }
+            })
+            .forever();
+
+        // Notifications from other apps, read as it starts: Neo's own, and
+        // on Linux any app's, where no one else shows them. Tests leave the
+        // bus of the session they run in alone.
+        if services {
+            serve(&io.started, told);
+        }
         io.started
             .listen(|proxy| {
                 std::thread::spawn(move || {
@@ -742,10 +900,17 @@ fn card(c: &Card) -> Element<Msg> {
         let choices = Later::ALL.iter().fold(row().spacing(4.0), |r, l| r.push(Button::new(text(l.label()).role(TextRole::Caption)).kind(ButtonKind::Ghost).padding([8.0, 3.0]).radius(6.0).on_press(Msg::Later(c.id, *l))));
         words = words.push(text("Remind me in").role(TextRole::Caption).tone(Tone::Muted).no_wrap()).push(Space::new(0.0, 4.0)).push(choices);
     } else if !c.note.body.is_empty() {
+        // As many lines as the card has room for: another app may send many.
+        let room = if c.actions.is_empty() && c.note.reveal.is_none() { 3 } else { 1 };
+        let body: Vec<&str> = c.note.body.lines().filter(|l| !l.trim().is_empty()).take(room).collect();
         // Written as a link where clicking the card opens the file.
-        words = words.push(text(c.note.body.clone()).role(TextRole::Caption).tone(if c.note.open.is_some() { Tone::Accent } else { Tone::Muted }).no_wrap());
+        words = words.push(text(body.join("\n")).role(TextRole::Caption).tone(if c.note.open.is_some() { Tone::Accent } else { Tone::Muted }).no_wrap());
     }
-    if c.note.reveal.is_some() && !c.choosing {
+    if !c.actions.is_empty() && !c.choosing {
+        // Two at the most: the card has room for no more.
+        let buttons = c.actions.iter().take(2).fold(row().spacing(4.0), |r, (key, name)| r.push(Button::new(text(name.clone()).role(TextRole::Caption).no_wrap()).kind(ButtonKind::Ghost).padding([8.0, 3.0]).radius(6.0).on_press(Msg::Act(c.id, key.clone()))));
+        words = words.push(Space::new(0.0, 4.0)).push(buttons);
+    } else if c.note.reveal.is_some() && !c.choosing {
         let link = row().spacing(5.0).align(Align::Center).push(icon(icons::FOLDER_OPEN).size(13.0)).push(text("Show in Files").role(TextRole::Caption));
         words = words.push(Space::new(0.0, 4.0)).push(Button::new(link).kind(ButtonKind::Ghost).padding([8.0, 3.0]).radius(6.0).on_press(Msg::Reveal(c.id)));
     }
@@ -758,7 +923,13 @@ fn card(c: &Card) -> Element<Msg> {
     let inside: Element<Msg> = container(body).height(CARD_H - 40.0).align_y(Align::Center).into();
     // The card itself opens the file, anywhere its buttons are not.
     let id = c.id;
-    let inside = if c.note.open.is_some() && !c.choosing { mouse_area(inside).on_press(move || Msg::Open(id)).into() } else { inside };
+    let inside = if c.note.open.is_some() && !c.choosing {
+        mouse_area(inside).on_press(move || Msg::Open(id)).into()
+    } else if c.default_action && !c.choosing {
+        mouse_area(inside).on_press(move || Msg::Act(id, "default".into())).into()
+    } else {
+        inside
+    };
     container(neo_desktop::ui::sheet(inside, CARD_W)).height(CARD_H).into()
 }
 
@@ -770,16 +941,13 @@ fn tiling_keys() -> [(HotKey, windows::Action); 10] {
 }
 
 /// Keeps NeoShell starting at login, for an installed copy, so that
-/// notifications have somewhere to go.
+/// notifications have somewhere to go: on other desktops, since Neo's
+/// own session starts it with the compositor.
 fn keep_at_startup() {
     let installed = std::env::current_exe().is_ok_and(|p| !p.components().any(|c| c.as_os_str() == "target"));
     let Ok(program) = std::env::current_exe() else { return };
-    let entry = neo_desktop::autostart::Entry { id: "org.neo.Shell", name: "NeoShell", program: &program, args: &[] };
-    // Unless the user has said that it is not to, in Settings or in `neo.toml`.
-    match (installed, neo_desktop::autostart::declined(entry.id), neo_desktop::autostart::is_enabled(&entry)) {
-        (true, false, false) => drop(neo_desktop::autostart::enable(&entry)),
-        (true, true, true) => drop(neo_desktop::autostart::disable(&entry)),
-        _ => {}
+    if installed {
+        let _ = neo_desktop::autostart::keep(&neo_desktop::autostart::Entry { id: "org.neo.Shell", name: "NeoShell", program: &program, args: &[] }, true);
     }
 }
 
@@ -865,11 +1033,19 @@ fn snapshots(dir: PathBuf) {
         notes = show(&notes, Notification::new("Backup finished", ""), None, start + 1.0);
         let at = start + 1.0 + SLIDE_IN.as_secs_f64() / 3.0;
         let size = size(notes.settled(at, look).cards.len());
-        let mut h = harness_at(Shell { desktop, notes, kept_in: None, wall: Behavior::from_sample(Wall), services: false }, size, at);
+        let mut h = harness_at(Shell { desktop, notes, kept_in: None, wall: Behavior::from_sample(Wall), services: false, back: channel() }, size, at);
         let path = dir.join(format!("{name}.png"));
         h.save_png(&path, 2.0).expect("write png");
         println!("wrote {}", path.display());
     }
+    // One from an app that is not Neo's, with its actions.
+    let desktop = Desktop::load();
+    let incoming = freedesktop::Incoming { id: 1, note: Notification::new("Ann Lee", "Are we still on for lunch at one?"), pixels: Some(sample_pixels()), actions: vec![("reply".into(), "Reply".into()), ("mute".into(), "Mute conversation".into())], default_action: true, lasts: None };
+    let notes = Notes::default().after(&step(Change::Bus(incoming), 100.0, 0, Look::of(&desktop))).0;
+    let mut h = harness_at(Shell { desktop, notes, kept_in: None, wall: Behavior::from_sample(Wall), services: false, back: channel() }, size(1), 100.0 + SLIDE_IN.as_secs_f64() * 2.0);
+    let path = dir.join("shell-notification-other-app.png");
+    h.save_png(&path, 2.0).expect("write png");
+    println!("wrote {}", path.display());
 }
 
 #[cfg(test)]
@@ -962,6 +1138,125 @@ mod tests {
         assert!(cards(&h)[0].leaving.is_some(), "then it starts to leave");
         at(5.0 + secs(SLIDE_OUT));
         assert!(cards(&h).is_empty() && !h.window_state().visible, "and is gone once it has slid out");
+    }
+
+    /// A notification from an app on the bus, with one action besides the default.
+    fn incoming(id: u32, title: &str, lasts: Option<Option<Duration>>) -> Msg {
+        Msg::Bus(freedesktop::Heard::Notify(freedesktop::Incoming { id, note: note(title), pixels: None, actions: vec![("reply".into(), "Reply".into())], default_action: true, lasts }))
+    }
+
+    /// NeoShell running, and what it tells the apps on the bus.
+    fn on_the_bus() -> (ReactiveHarness<Shell>, Sender<Back>, Receiver<Back>) {
+        let mut s = shell();
+        let (to, told) = channel();
+        s.back.0 = to.clone();
+        (running(s), to, told)
+    }
+
+    #[test]
+    fn another_apps_notification_is_replaced_in_its_place() {
+        let (mut h, _to, told) = on_the_bus();
+        h.app_mut().send(incoming(7, "Ann", None));
+        h.app_mut().send(incoming(8, "Bob", None));
+        let id = cards(&h)[0].id;
+        at(4.0);
+        h.app_mut().send(incoming(7, "Ann, again", None));
+        let now = cards(&h);
+        assert_eq!(now.iter().map(|c| c.note.title.as_str()).collect::<Vec<_>>(), ["Ann, again", "Bob"], "the same card, saying something new");
+        assert_eq!(now[0].id, id);
+        assert_eq!(offset(&now[0], frp::now(), LOOK), 0.0, "without sliding in again");
+        // One being asked when to show again goes on being asked.
+        h.app_mut().send(Msg::Choose(id));
+        h.app_mut().send(incoming(7, "Ann, a third time", None));
+        assert!(cards(&h)[0].choosing);
+        h.app_mut().send(Msg::Choose(id));
+        h.app_mut().send(incoming(7, "Ann, again", None));
+        at(8.0);
+        assert_eq!(cards(&h).iter().map(|c| c.note.title.as_str()).collect::<Vec<_>>(), ["Ann, again"], "and it stays as long as a new one");
+        assert!(!told.try_iter().any(|b| matches!(b, Back::Closed(7, _))), "replacing it does not close it");
+    }
+
+    #[test]
+    fn one_replaced_just_as_its_time_is_up_is_not_said_to_have_closed() {
+        for late in [5.1, 60.0] {
+            let (mut h, _to, told) = on_the_bus();
+            h.app_mut().send(incoming(7, "50%", None));
+            // Its time is up, and nothing has happened since to say so.
+            at(late);
+            h.app_mut().send(incoming(7, "100%", None));
+            let now = cards(&h);
+            assert_eq!(now.iter().map(|c| (c.note.title.as_str(), c.leaving)).collect::<Vec<_>>(), [("100%", None)]);
+            assert_eq!(told.try_iter().collect::<Vec<_>>(), []);
+            at(late + 6.0);
+            h.app_mut().send(Msg::Tick);
+            assert_eq!(told.try_iter().collect::<Vec<_>>(), [Back::Closed(7, Closed::Expired)]);
+        }
+    }
+
+    #[test]
+    fn an_app_on_the_bus_hears_what_became_of_its_notification() {
+        let (mut h, _to, told) = on_the_bus();
+        let told = || told.try_iter().collect::<Vec<_>>();
+        // Its time comes as any other's does.
+        h.app_mut().send(incoming(7, "Ann", None));
+        at(4.0);
+        h.app_mut().send(Msg::Tick);
+        assert_eq!(told(), []);
+        at(6.0);
+        h.app_mut().send(Msg::Tick);
+        assert_eq!(told(), [Back::Closed(7, Closed::Expired)]);
+        h.app_mut().send(Msg::Tick);
+        assert_eq!(told(), [], "said once");
+        // One that stays until it is put away; an action is passed on, and puts it away.
+        h.app_mut().send(incoming(8, "Call", Some(None)));
+        at(600.0);
+        h.app_mut().send(Msg::Tick);
+        let call = cards(&h)[0].clone();
+        assert_eq!((call.bus, call.leaving), (Some(8), None));
+        h.app_mut().send(Msg::Act(call.id, "reply".into()));
+        assert_eq!(told(), [Back::Action(8, "reply".into()), Back::Closed(8, Closed::Dismissed)]);
+        h.app_mut().send(Msg::Act(call.id, "reply".into()));
+        assert_eq!(told(), [], "pressed again on its way out, it does nothing");
+        // The app can take one back; Neo's own are nothing to the bus.
+        h.app_mut().send(incoming(9, "Gone soon", None));
+        h.app_mut().send(Msg::Bus(freedesktop::Heard::Close(9)));
+        assert_eq!(told(), [Back::Closed(9, Closed::Asked)]);
+        h.app_mut().send(Msg::Notify(note("Neo's own"), None));
+        let own = cards(&h).last().unwrap().id;
+        h.app_mut().send(Msg::Dismiss(own));
+        assert_eq!(told(), []);
+        // One for as long as the app says, whatever Settings does.
+        at(700.0);
+        h.app_mut().send(incoming(10, "Briefly", Some(Some(Duration::from_secs(1)))));
+        at(702.0);
+        assert!(cards(&h).is_empty());
+    }
+
+    #[test]
+    fn an_app_hears_that_its_time_is_up_though_nothing_else_happens() {
+        let (mut h, _to, told) = on_the_bus();
+        h.app_mut().send(incoming(7, "Ann", None));
+        at(6.0);
+        // Frames, and the timer every Neo app has, are all there is.
+        for i in 0..4 {
+            at(6.0 + f64::from(i));
+            h.frame(Duration::from_secs(1), 1.0);
+        }
+        assert_eq!(told.try_iter().collect::<Vec<_>>(), [Back::Closed(7, Closed::Expired)]);
+    }
+
+    #[test]
+    fn a_card_from_another_app_is_pressed_for_its_default_action_and_its_buttons_for_theirs() {
+        let words = neo::Point::new(MARGIN + 60.0, MARGIN + 34.0);
+        let button = neo::Point::new(MARGIN + 44.0, MARGIN + 78.0);
+        for (press, key) in [(words, "default"), (button, "reply")] {
+            let (mut h, _to, told) = on_the_bus();
+            h.app_mut().send(incoming(7, "Ann", Some(None)));
+            at(secs(SLIDE_IN) * 2.0);
+            h.render(1.0);
+            h.click(press);
+            assert_eq!(told.try_iter().collect::<Vec<_>>(), [Back::Action(7, key.into()), Back::Closed(7, Closed::Dismissed)]);
+        }
     }
 
     #[test]
