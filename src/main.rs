@@ -31,7 +31,7 @@ use neo::frp::{self, Behavior, Mut, Sample, Sink, Time};
 use neo::prelude::*;
 use neo::{Cx, DrawCx, Event, EventCx, Image, Inputs, KeyEvent, Limits, Outputs, Point, Proxy, Reactive, Rect, Size, Status, Widget};
 use neo_desktop::Desktop;
-use neo_desktop::control::{Args, Commands};
+use neo_desktop::control::{Args, Commands, Effect, Reply};
 use neo_desktop::notify::{Inbox, Notification};
 use neo_desktop::reactive::Shared;
 use serde_json::json;
@@ -176,7 +176,7 @@ impl Change {
             Msg::Bus(freedesktop::Heard::Close(id)) => Change::Withdraw(id),
             Msg::Act(id, key) => Change::Act(id, key),
             Msg::Tick => Change::Wake { pictures },
-            Msg::Tiling(_) | Msg::Tile(_) | Msg::Focused(_) | Msg::Restart => return None,
+            Msg::Tiling(_) | Msg::Tile(_) | Msg::Focused(_) | Msg::Restart | Msg::Shown(_) | Msg::Aside(_) => return None,
         })
     }
 }
@@ -508,6 +508,10 @@ enum Msg {
     /// Start again on the version installed, as NeoToolbox's Restart
     /// button asks: once no card is on screen.
     Restart,
+    /// `shell.notifications`, answered with the cards on screen.
+    Shown(Reply),
+    /// `shell.put-aside`, answered with the notifications put aside.
+    Aside(Reply),
 }
 
 /// What NeoShell can be asked to do by name: from a key in its settings
@@ -516,23 +520,38 @@ fn commands() -> Commands<Msg> {
     use windows::Action::*;
     let tile = |action| move || Msg::Tile(action);
     Commands::new("neo-shell", "shell")
-        .with("notify", "TITLE [BODY]", "Shows a notification with TITLE, and BODY under it if given.", |a| Ok(Msg::Notify(Notification::new(a.text(0)?, a.optional(1, Args::text)?.unwrap_or_default()), None)))
+        .with("notify", "title: text, body?: text", "Shows a notification with TITLE, and BODY under it if given.", |a| Ok(Msg::Notify(Notification::new(a.text(0)?, a.optional(1, Args::text)?.unwrap_or_default()), None)))
+        .effect(Effect::Change)
+        .query("notifications", "", "list {title: text, body: text, path?: path}", "The notifications on screen now, the newest last; path is the file one is about, if any.", |_, reply| Ok(Msg::Shown(reply)))
+        .effect(Effect::Read)
+        .query("put-aside", "", "list {title: text, body: text, due: time}", "The notifications put aside, the soonest first, and when each is to be shown again.", |_, reply| Ok(Msg::Aside(reply)))
+        .effect(Effect::Read)
         .add("tiling.focus-next", "Gives the keyboard to the next tiled window.", tile(FocusNext))
+        .effect(Effect::Change)
         .add("tiling.focus-previous", "Gives the keyboard to the tiled window before.", tile(FocusPrevious))
+        .effect(Effect::Change)
         .add("tiling.make-main", "Makes the window that has the keyboard the main one; if it is, the next one.", tile(Promote))
+        .effect(Effect::Change)
         .add("tiling.grow", "Gives the main windows more of the screen.", tile(Grow))
+        .effect(Effect::Change)
         .add("tiling.shrink", "Gives the main windows less of the screen.", tile(Shrink))
+        .effect(Effect::Change)
         .add("tiling.more-main", "Makes one more window a main one.", tile(MoreMasters))
+        .effect(Effect::Change)
         .add("tiling.fewer-main", "Makes one fewer window a main one.", tile(FewerMasters))
+        .effect(Effect::Change)
         .add("tiling.next-layout", "Changes to the next layout.", tile(NextLayout))
+        .effect(Effect::Change)
         .add("tiling.float", "Lets the window that has the keyboard float, or tiles it again.", tile(ToggleFloat))
+        .effect(Effect::Change)
         .add("tiling.retile", "Puts every tiled window back where its layout says.", tile(Retile))
+        .effect(Effect::Change)
         .restart(|| Msg::Restart)
-        .event("notified", "title, body, path", "A notification was shown; path is the file it is about, if any.")
-        .event("reminded", "title, body, path", "A notification put aside was shown again, its time having come.")
-        .event("put-aside", "title, seconds", "A notification was put aside, to be shown again in so many seconds.")
-        .event("tiling", "on", "Tiling was turned on, or off.")
-        .event("focused", "app", "The window of another app took the keyboard, while windows are tiled.")
+        .event("notified", "title: text, body: text, path?: path", "A notification was shown; path is the file it is about, if any.")
+        .event("reminded", "title: text, body: text, path?: path", "A notification put aside was shown again, its time having come.")
+        .event("put-aside", "title: text, seconds: integer", "A notification was put aside, to be shown again in so many seconds.")
+        .event("tiling", "on: bool", "Tiling was turned on, or off.")
+        .event("focused", "app: text", "The window of another app took the keyboard, while windows are tiled.")
 }
 
 /// Holds a card `by` pixels to the right of its place, at its full width.
@@ -796,6 +815,22 @@ impl Reactive for Shell {
                 })
             })
             .forever();
+        // Asked by name: what is on screen, and what is put aside.
+        let on_screen = notes.zip(&context, |n, (t, _, look)| n.settled(t, look));
+        let asked = io.ui.filter_map(|m| if let Msg::Shown(r) = m { Some(r) } else { None });
+        shared.answer(&asked, &on_screen, |n| {
+            let shown = n.cards.iter().filter(|c| c.leaving.is_none()).map(|c| {
+                let path = c.note.open.as_ref().or(c.note.reveal.as_ref()).map(|p| p.display().to_string());
+                json!({ "title": c.note.title, "body": c.note.body, "path": path })
+            });
+            json!(shown.collect::<Vec<_>>())
+        });
+        let asked = io.ui.filter_map(|m| if let Msg::Aside(r) = m { Some(r) } else { None });
+        shared.answer(&asked, &notes, |n| {
+            let mut aside: Vec<_> = n.reminders.iter().collect();
+            aside.sort_by_key(|r| r.due);
+            json!(aside.iter().map(|r| json!({ "title": r.note.title, "body": r.note.body, "due": r.due })).collect::<Vec<_>>())
+        });
         let tiling_on = io.ui.filter_map(|m| if let Msg::Tiling(on) = m { Some(on) } else { None });
         shared.emit(&tiling_on, "tiling", |on| json!({ "on": on }));
         shared.emit(&io.ui.filter_map(|m| if let Msg::Focused(app) = m { Some(app) } else { None }), "focused", |app| json!({ "app": app }));
@@ -1553,6 +1588,51 @@ mod tests {
         h.app_mut().send(Msg::Later(again, Later::TenMinutes));
         let kept = h.app().handle().notes.sample().reminders;
         assert_eq!(kept.iter().map(|r| (r.note.title.as_str(), r.due)).collect::<Vec<_>>(), [("Sooner", 90_600)]);
+    }
+
+    #[test]
+    fn a_typed_command_refuses_a_bad_argument_and_says_why() {
+        let run = |args: Vec<serde_json::Value>| commands().resolve(&neo_desktop::control::Invocation { name: "shell.notify".into(), args }).err();
+        assert_eq!(run(vec![json!("A"), json!("B"), json!("C")]).as_deref(), Some("shell.notify takes at most 2 arguments, and was given 3 (shell.notify TITLE [BODY])"));
+        assert_eq!(run(vec![]).as_deref(), Some("shell.notify needs text as its argument 1 (title) (shell.notify TITLE [BODY])"));
+        let tile = commands().resolve(&neo_desktop::control::Invocation { name: "shell.tiling.grow".into(), args: vec![json!(2)] }).err();
+        assert_eq!(tile.as_deref(), Some("shell.tiling.grow takes no arguments, and was given 1"));
+        for info in commands().commands() {
+            assert!(info.effect.is_some() && info.params.is_some(), "{} is typed and says its effect", info.name);
+        }
+    }
+
+    /// Asks NeoShell `name` and waits for its answer.
+    fn ask(h: &mut ReactiveHarness<Shell>, name: &str) -> serde_json::Value {
+        let (m, answer) = h.app().handle().shared.control.with(|c| c.commands().resolve_asking(&neo_desktop::control::Invocation::new(name))).unwrap();
+        h.app_mut().send(m);
+        answer.unwrap().wait().unwrap()
+    }
+
+    #[test]
+    fn the_notifications_on_screen_are_answered() {
+        let mut h = running(shell());
+        assert_eq!(ask(&mut h, "shell.notifications"), json!([]));
+        h.app_mut().send(Msg::Notify(Notification::new("Saved", "a.png").open("/tmp/a.png"), None));
+        h.app_mut().send(Msg::Notify(note("Backup finished"), None));
+        assert_eq!(ask(&mut h, "shell.notifications"), json!([{ "title": "Saved", "body": "a.png", "path": "/tmp/a.png" }, { "title": "Backup finished", "body": "body" }]));
+        // Once their time is up they are leaving, and no longer said to be on screen.
+        at(5.0);
+        assert_eq!(ask(&mut h, "shell.notifications"), json!([]));
+    }
+
+    #[test]
+    fn the_notifications_put_aside_are_answered_soonest_first() {
+        let wall = Var::new(1000u64);
+        let mut s = shell();
+        s.wall = wall.behavior();
+        let mut h = running(s);
+        h.app_mut().send(Msg::Notify(note("Later"), None));
+        h.app_mut().send(Msg::Notify(note("Sooner"), None));
+        let (later, sooner) = (cards(&h)[0].id, cards(&h)[1].id);
+        h.app_mut().send(Msg::Later(later, Later::Tomorrow));
+        h.app_mut().send(Msg::Later(sooner, Later::Hour));
+        assert_eq!(ask(&mut h, "shell.put-aside"), json!([{ "title": "Sooner", "body": "body", "due": 1000 + 3600 }, { "title": "Later", "body": "body", "due": 1000 + 86_400 }]));
     }
 
     #[test]
