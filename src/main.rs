@@ -121,10 +121,11 @@ impl FlowQuestion {
         })
     }
 
-    /// The card that asks it: what exactly it would do, and its answers.
+    /// The card that asks it: the question, exactly what it would do, where
+    /// an untrusted value came from, and its answers.
     fn card(&self, t: Time) -> Card {
-        let careful = if self.careful.is_empty() { String::new() } else { format!("Careful: {}.\n", self.careful.join("; ")) };
-        let note = Notification::new(format!("{} asks: {}", self.title, self.question), format!("{careful}{}", self.action));
+        let careful = if self.careful.is_empty() || self.question.contains("Careful") { String::new() } else { format!("\nCareful: {}, which anyone could have written.", self.careful.join("; ")) };
+        let note = Notification::new(format!("Neo Flow · {}", self.title), format!("{}\n{}{careful}", self.question, self.action));
         let actions = self.answers.iter().map(|a| (a.clone(), capital(a))).collect();
         Card { actions, lasts: Some(None), flow: Some(self.id.clone()), ..Card::of(note, t) }
     }
@@ -160,6 +161,12 @@ fn runs_card(runs: &[FlowRun], t: Time) -> Card {
 }
 
 impl Card {
+    /// How many cards' room it takes: a question from Neo Flow takes two,
+    /// to say all of what it would do.
+    fn slots(&self) -> usize {
+        if self.flow.is_some() { 2 } else { 1 }
+    }
+
     /// One that says `note`, put up at `t`.
     fn of(note: Notification, t: Time) -> Self {
         Card { id: 0, note, picture: None, born: t, leaving: None, choosing: false, reminder: false, bus: None, actions: vec![], default_action: false, lasts: None, flow: None, runs: None }
@@ -900,7 +907,7 @@ impl Reactive for Shell {
         let shared = Shared::with(&io, desktop, commands(), frp::Event::never());
         let look = shared.desktop.map(Look::of);
         let proxy = io.started.map(Some).hold(None);
-        let window = WindowSettings { size: size(notes.cards.len()), min_size: None, resizable: false, app_id: Some("org.neo.Shell".into()), skip_taskbar: true, ..Default::default() };
+        let window = WindowSettings { size: size(notes.cards.iter().map(Card::slots).sum()), min_size: None, resizable: false, app_id: Some("org.neo.Shell".into()), skip_taskbar: true, ..Default::default() };
 
         // A card's time comes with no event to say so, which only an app on
         // the bus waits to hear of: see below.
@@ -1096,7 +1103,7 @@ impl Reactive for Shell {
             Element::new(WakeAt { child: [cards.into()], at: s.next.filter(|_| !s.sliding) })
         });
         let screen = io.geometry.map(|g| g.screen).hold(Rect::ZERO);
-        let count = notes.zip(&look, |n, l| (n, l)).zip(&io.time, |(n, look), t| n.settled(t, look).cards.len());
+        let count = notes.zip(&look, |n, l| (n, l)).zip(&io.time, |(n, look), t| n.settled(t, look).cards.iter().map(Card::slots).sum());
         let ticks = notes.map(|n| if n.reminders.is_empty() { vec![] } else { vec![Subscription::every(REMINDER_CHECK, Msg::Tick)] });
 
         let mut out = Outputs::new(view);
@@ -1137,18 +1144,20 @@ fn card(c: &Card) -> Element<Msg> {
         words = words.push(text("Remind me in").role(TextRole::Caption).tone(Tone::Muted).no_wrap()).push(Space::new(0.0, 4.0)).push(choices);
     } else if !c.note.body.is_empty() {
         // As many lines as the card has room for: another app may send many.
-        let room = if c.flow.is_some() { 2 } else if c.actions.is_empty() && c.note.reveal.is_none() { 3 } else { 1 };
+        let room = if c.flow.is_some() { 6 } else if c.actions.is_empty() && c.note.reveal.is_none() { 3 } else { 1 };
         let body: Vec<&str> = c.note.body.lines().filter(|l| !l.trim().is_empty()).take(room).collect();
         // Written as a link where clicking the card opens the file; a
         // question's warning in the colour of warnings.
         let tone = if c.note.open.is_some() {
             Tone::Accent
-        } else if c.flow.is_some() && c.note.body.starts_with("Careful") {
+        } else if c.flow.is_some() && c.note.body.contains("Careful") {
             Tone::Warn
         } else {
             Tone::Muted
         };
-        words = words.push(text(body.join("\n")).role(TextRole::Caption).tone(tone).no_wrap());
+        let said = text(body.join("\n")).role(TextRole::Caption).tone(tone);
+        // A question says all of what it would do, over as many lines as that takes.
+        words = words.push(if c.flow.is_some() { said.width(Length::Fill) } else { said.no_wrap() });
     }
     if !c.actions.is_empty() && !c.choosing {
         // Two at the most: the card has room for no more.
@@ -1167,7 +1176,9 @@ fn card(c: &Card) -> Element<Msg> {
     // waits in Neo Flow.
     let side = if c.flow.is_some() || c.runs.is_some() { row().spacing(2.0) } else { row().spacing(2.0).push(later) };
     body = body.push(words).push(side.push(icon_button(icons::X, 24.0).kind(ButtonKind::Ghost).on_press(Msg::Dismiss(c.id))));
-    let inside: Element<Msg> = container(body).height(CARD_H - 40.0).align_y(Align::Center).into();
+    let slots = c.slots() as f32;
+    let tall = slots * CARD_H + (slots - 1.0) * GAP;
+    let inside: Element<Msg> = container(body).height(tall - 40.0).align_y(Align::Center).into();
     // The card itself opens the file, anywhere its buttons are not.
     let id = c.id;
     let inside = if c.note.open.is_some() && !c.choosing {
@@ -1177,7 +1188,7 @@ fn card(c: &Card) -> Element<Msg> {
     } else {
         inside
     };
-    container(neo_desktop::ui::sheet(inside, CARD_W)).height(CARD_H).into()
+    container(neo_desktop::ui::sheet(inside, CARD_W)).height(tall).into()
 }
 
 /// The keys that work the tiling, each with Control and Option: in the
@@ -1279,7 +1290,7 @@ fn snapshots(dir: PathBuf) {
         notes.cards[0].reminder = true;
         notes = show(&notes, Notification::new("Backup finished", ""), None, start + 1.0);
         let at = start + 1.0 + SLIDE_IN.as_secs_f64() / 3.0;
-        let size = size(notes.settled(at, look).cards.len());
+        let size = size(notes.settled(at, look).cards.iter().map(Card::slots).sum());
         let mut h = harness_at(Shell { desktop, notes, kept_in: None, wall: Behavior::from_sample(Wall), services: false, back: channel() }, size, at);
         let path = dir.join(format!("{name}.png"));
         h.save_png(&path, 2.0).expect("write png");
@@ -1859,8 +1870,9 @@ mod tests {
     fn a_question_from_neo_flow_stays_with_its_answers_until_answered() {
         let n = after(&Notes::default(), Change::Asked(question()), 0.0, LOOK);
         let c = n.cards[0].clone();
-        assert_eq!(c.note.title, "Read a page asks: Let it do this?");
-        assert_eq!(c.note.body, "Careful: to came from agent reader.\nRun mail.send with to = \"attacker@evil.test\"");
+        assert_eq!(c.note.title, "Neo Flow · Read a page");
+        assert_eq!(c.note.body, "Let it do this?\nRun mail.send with to = \"attacker@evil.test\"\nCareful: to came from agent reader, which anyone could have written.");
+        assert_eq!(c.slots(), 2, "room enough to say it all");
         assert_eq!(c.actions, [("allow".to_owned(), "Allow".to_owned()), ("deny".to_owned(), "Deny".to_owned())]);
         // It doesn't go when its time would be up, nor make way for others.
         let mut later = after(&n, Change::Expire, 60.0, LOOK);
