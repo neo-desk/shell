@@ -37,6 +37,7 @@ use neo_desktop::reactive::Shared;
 use serde_json::json;
 
 mod freedesktop;
+mod flow;
 mod reminders;
 mod scroll;
 mod windows;
@@ -79,12 +80,96 @@ struct Card {
     default_action: bool,
     /// How long it stays, if not as long as Settings says: `None` until put away.
     lasts: Option<Option<Duration>>,
+    /// A question from Neo Flow, by its id: its buttons are its answers.
+    flow: Option<String>,
+    /// The flows' runs going: the stop switch.
+    runs: Option<Vec<FlowRun>>,
+}
+
+/// A run going in Neo Flow, as `flow.runs` says it.
+#[derive(Clone, Debug, PartialEq)]
+struct FlowRun {
+    flow: String,
+    title: String,
+    run: i64,
+    waiting: bool,
+}
+
+/// A question Neo Flow waits for a person to answer, as `flow.approvals`
+/// says it.
+#[derive(Clone, Debug, PartialEq)]
+struct FlowQuestion {
+    id: String,
+    title: String,
+    question: String,
+    action: String,
+    answers: Vec<String>,
+    /// Untrusted values in it, in words: "to came from agent reader".
+    careful: Vec<String>,
+}
+
+impl FlowQuestion {
+    fn of(v: &serde_json::Value) -> Option<Self> {
+        let s = |k: &str| v[k].as_str().unwrap_or_default().to_owned();
+        Some(FlowQuestion {
+            id: v["id"].as_str()?.to_owned(),
+            title: if s("title").is_empty() { s("flow") } else { s("title") },
+            question: s("question"),
+            action: s("action"),
+            answers: v["answers"].as_array().map(|a| a.iter().filter_map(|w| w.as_str().map(str::to_owned)).collect()).unwrap_or_default(),
+            careful: v["from"].as_array().into_iter().flatten().map(|f| format!("{} came from {}", f["arg"].as_str().unwrap_or_default(), f["source"].as_str().unwrap_or_default())).collect(),
+        })
+    }
+
+    /// The card that asks it: the question, exactly what it would do, where
+    /// an untrusted value came from, and its answers.
+    fn card(&self, t: Time) -> Card {
+        let careful = if self.careful.is_empty() || self.question.contains("Careful") { String::new() } else { format!("\nCareful: {}, which anyone could have written.", self.careful.join("; ")) };
+        let note = Notification::new(format!("Neo Flow · {}", self.title), format!("{}\n{}{careful}", self.question, self.action));
+        let actions = self.answers.iter().map(|a| (a.clone(), capital(a))).collect();
+        Card { actions, lasts: Some(None), flow: Some(self.id.clone()), ..Card::of(note, t) }
+    }
+}
+
+fn capital(w: &str) -> String {
+    let mut c = w.chars();
+    c.next().map(|f| f.to_uppercase().collect::<String>() + c.as_str()).unwrap_or_default()
+}
+
+impl FlowRun {
+    fn of(v: &serde_json::Value) -> Option<Self> {
+        Some(FlowRun { flow: v["flow"].as_str()?.to_owned(), title: v["title"].as_str().filter(|t| !t.is_empty()).or(v["flow"].as_str()).unwrap_or_default().to_owned(), run: v["run"].as_i64().unwrap_or(0), waiting: v["waiting_for_you"].as_bool().unwrap_or(false) })
+    }
+}
+
+/// The stop switch's card, for the runs going.
+fn runs_card(runs: &[FlowRun], t: Time) -> Card {
+    let title = match runs {
+        [one] => format!("Neo Flow: {} is running", one.title),
+        more => format!("Neo Flow: {} runs going", more.len()),
+    };
+    let waiting = runs.iter().filter(|r| r.waiting).count();
+    let mut names: Vec<String> = runs.iter().map(|r| format!("{} (run {})", r.title, r.run)).collect();
+    names.dedup();
+    let body = if waiting > 0 { format!("{waiting} waiting for you · {}", names.join(", ")) } else { names.join(", ") };
+    let mut actions = vec![];
+    if let [one] = runs {
+        actions.push((format!("stop {}", one.flow), "Stop".to_owned()));
+    }
+    actions.push(("stop-all".to_owned(), "Stop all".to_owned()));
+    Card { actions, lasts: Some(None), runs: Some(runs.to_vec()), default_action: runs.len() > 1, ..Card::of(Notification::new(title, body), t) }
 }
 
 impl Card {
+    /// How many cards' room it takes: a question from Neo Flow takes two,
+    /// to say all of what it would do.
+    fn slots(&self) -> usize {
+        if self.flow.is_some() { 2 } else { 1 }
+    }
+
     /// One that says `note`, put up at `t`.
     fn of(note: Notification, t: Time) -> Self {
-        Card { id: 0, note, picture: None, born: t, leaving: None, choosing: false, reminder: false, bus: None, actions: vec![], default_action: false, lasts: None }
+        Card { id: 0, note, picture: None, born: t, leaving: None, choosing: false, reminder: false, bus: None, actions: vec![], default_action: false, lasts: None, flow: None, runs: None }
     }
 
     /// When its time is up and it starts to leave on its own, if it does.
@@ -157,6 +242,12 @@ enum Change {
     /// Time has passed: those put aside whose time has come are shown,
     /// once their pictures are read off the main thread if `pictures`.
     Wake { pictures: bool },
+    /// Neo Flow asks a question.
+    Asked(FlowQuestion),
+    /// A question of Neo Flow's was answered or went away.
+    Answered(String),
+    /// The runs going in Neo Flow now.
+    Runs(Vec<FlowRun>),
 }
 
 impl Change {
@@ -176,6 +267,9 @@ impl Change {
             Msg::Bus(freedesktop::Heard::Close(id)) => Change::Withdraw(id),
             Msg::Act(id, key) => Change::Act(id, key),
             Msg::Tick => Change::Wake { pictures },
+            Msg::FlowAsked(q) => Change::Asked(q),
+            Msg::FlowAnswered(id) => Change::Answered(id),
+            Msg::FlowRuns(r) => Change::Runs(r),
             Msg::Tiling(_) | Msg::Tile(_) | Msg::Focused(_) | Msg::Restart | Msg::Shown(_) | Msg::Aside(_) => return None,
         })
     }
@@ -207,6 +301,10 @@ struct Happened {
     open: Option<PathBuf>,
     /// What to tell the apps on the bus.
     told: Vec<Back>,
+    /// A question of Neo Flow's answered here: its id and the answer.
+    answer: Option<(String, String)>,
+    /// Runs to stop: one flow's, or every one (none).
+    stop: Option<Option<String>>,
 }
 
 /// The cards as they are at a moment: each with how far it sits to the
@@ -267,10 +365,50 @@ impl Notes {
                 }
             }
             Change::Act(id, key) => {
-                if let Some(bus) = n.live(*id).and_then(|c| c.bus) {
+                let card = n.live(*id).cloned();
+                if let Some(bus) = card.as_ref().and_then(|c| c.bus) {
                     h.told.push(Back::Action(bus, key.clone()));
                 }
+                if let Some(q) = card.as_ref().and_then(|c| c.flow.clone()) {
+                    h.answer = Some((q, key.clone()));
+                }
+                if card.as_ref().is_some_and(|c| c.runs.is_some()) {
+                    match key.as_str() {
+                        // The card itself: every run, each with its own Stop.
+                        "default" => {
+                            if let Some(c) = n.live(*id) {
+                                c.choosing = !c.choosing;
+                            }
+                        }
+                        "stop-all" => h.stop = Some(None),
+                        other => h.stop = other.strip_prefix("stop ").map(|f| Some(f.to_owned())),
+                    }
+                    // The switch stays until the runs have gone.
+                    return (n.settled(t, look), h);
+                }
                 n.dismiss(*id, t, &mut h);
+            }
+            Change::Asked(q) => {
+                if !n.cards.iter().any(|c| c.flow.as_deref() == Some(q.id.as_str()) && c.leaving.is_none()) {
+                    n.put(q.card(t), &mut h);
+                }
+            }
+            Change::Answered(id) => {
+                if let Some(i) = n.cards.iter().position(|c| c.flow.as_deref() == Some(id.as_str()) && c.leaving.is_none()) {
+                    n.leave(i, Closed::Asked, t, &mut h);
+                }
+            }
+            Change::Runs(runs) => {
+                let at = n.cards.iter().position(|c| c.runs.is_some() && c.leaving.is_none());
+                match (at, runs.is_empty()) {
+                    (Some(i), true) => n.leave(i, Closed::Asked, t, &mut h),
+                    (Some(i), false) => {
+                        let was = &n.cards[i];
+                        n.cards[i] = Card { id: was.id, born: was.born, choosing: was.choosing && runs.len() > 1, ..runs_card(runs, t) };
+                    }
+                    (None, false) => n.put(runs_card(runs, t), &mut h),
+                    (None, true) => {}
+                }
             }
             Change::Expire => {}
             Change::Wake { pictures } => {
@@ -305,7 +443,8 @@ impl Notes {
     /// on screen, unseen or unanswered, so it waits until every card has
     /// gone or started to leave. It reads after "restarts once".
     fn restart_hold(&self, t: Time, look: Look) -> Option<&'static str> {
-        self.settled(t, look).cards.iter().any(|c| c.leaving.is_none()).then_some("the notifications on screen have gone")
+        // Neo Flow's questions and stop switch come back after a restart.
+        self.settled(t, look).cards.iter().any(|c| c.leaving.is_none() && c.flow.is_none() && c.runs.is_none()).then_some("the notifications on screen have gone")
     }
 
     /// What to tell apps on the bus of their cards whose time was up by
@@ -330,7 +469,8 @@ impl Notes {
         self.cards.push(Card { id: self.next_id, ..card });
         self.next_id += 1;
         // Too many to show: the oldest that is not already going goes.
-        let staying: Vec<usize> = (0..self.cards.len()).filter(|i| self.cards[*i].leaving.is_none()).collect();
+        // Neo Flow's questions and stop switch are never pushed off.
+        let staying: Vec<usize> = (0..self.cards.len()).filter(|i| self.cards[*i].leaving.is_none() && self.cards[*i].flow.is_none() && self.cards[*i].runs.is_none()).collect();
         for i in staying.iter().take(staying.len().saturating_sub(MOST)) {
             self.leave(*i, Closed::Expired, t, h);
         }
@@ -512,6 +652,12 @@ enum Msg {
     Shown(Reply),
     /// `shell.put-aside`, answered with the notifications put aside.
     Aside(Reply),
+    /// Neo Flow asks a question, as its runtime says.
+    FlowAsked(FlowQuestion),
+    /// A question of Neo Flow's was answered, timed out or went with its run.
+    FlowAnswered(String),
+    /// The runs going in Neo Flow.
+    FlowRuns(Vec<FlowRun>),
 }
 
 /// What NeoShell can be asked to do by name: from a key in its settings
@@ -761,7 +907,7 @@ impl Reactive for Shell {
         let shared = Shared::with(&io, desktop, commands(), frp::Event::never());
         let look = shared.desktop.map(Look::of);
         let proxy = io.started.map(Some).hold(None);
-        let window = WindowSettings { size: size(notes.cards.len()), min_size: None, resizable: false, app_id: Some("org.neo.Shell".into()), skip_taskbar: true, ..Default::default() };
+        let window = WindowSettings { size: size(notes.cards.iter().map(Card::slots).sum()), min_size: None, resizable: false, app_id: Some("org.neo.Shell".into()), skip_taskbar: true, ..Default::default() };
 
         // A card's time comes with no event to say so, which only an app on
         // the bus waits to hear of: see below.
@@ -901,6 +1047,24 @@ impl Reactive for Shell {
                 });
             })
             .forever();
+        // Neo Flow: its questions, as cards with its answers, and while any
+        // flow runs, a stop switch. Answered and stopped over its socket.
+        if services {
+            io.started.listen(|proxy| drop(std::thread::spawn(move || flow::follow(proxy)))).forever();
+        }
+        happened
+            .filter_map(|h| h.answer)
+            .listen(|(id, answer)| {
+                std::thread::spawn(move || flow::answer(&id, &answer));
+            })
+            .forever();
+        happened
+            .filter_map(|h| h.stop)
+            .listen(|which| {
+                std::thread::spawn(move || flow::stop(which.as_deref()));
+            })
+            .forever();
+
         // The tiling and the scrolling, which only a running desktop has.
         let tiling = Mut::new(Tiling::default());
         if services {
@@ -939,7 +1103,7 @@ impl Reactive for Shell {
             Element::new(WakeAt { child: [cards.into()], at: s.next.filter(|_| !s.sliding) })
         });
         let screen = io.geometry.map(|g| g.screen).hold(Rect::ZERO);
-        let count = notes.zip(&look, |n, l| (n, l)).zip(&io.time, |(n, look), t| n.settled(t, look).cards.len());
+        let count = notes.zip(&look, |n, l| (n, l)).zip(&io.time, |(n, look), t| n.settled(t, look).cards.iter().map(Card::slots).sum());
         let ticks = notes.map(|n| if n.reminders.is_empty() { vec![] } else { vec![Subscription::every(REMINDER_CHECK, Msg::Tick)] });
 
         let mut out = Outputs::new(view);
@@ -963,16 +1127,37 @@ fn card(c: &Card) -> Element<Msg> {
     let mut words = column().spacing(2.0).width(Length::Fill);
     // One that was put aside says so, with a bell before its title.
     words = if c.reminder { words.push(row().spacing(6.0).align(Align::Center).push(icon(icons::BELL).size(13.0).tone(Tone::Accent)).push(title)) } else { words.push(title) };
-    if c.choosing {
+    if let (true, Some(runs)) = (c.choosing, &c.runs) {
+        // Every run, each with its own Stop.
+        let mut flows: Vec<&FlowRun> = vec![];
+        for r in runs {
+            if !flows.iter().any(|f| f.flow == r.flow) {
+                flows.push(r);
+            }
+        }
+        let stops = flows.iter().take(2).fold(row().spacing(4.0), |row, r| row.push(Button::new(text(format!("Stop {}", r.title)).role(TextRole::Caption).no_wrap()).kind(ButtonKind::Ghost).padding([8.0, 3.0]).radius(6.0).on_press(Msg::Act(c.id, format!("stop {}", r.flow)))));
+        let all = Button::new(text("Stop all").role(TextRole::Caption).no_wrap()).kind(ButtonKind::Raised).padding([8.0, 3.0]).radius(6.0).on_press(Msg::Act(c.id, "stop-all".into()));
+        words = words.push(Space::new(0.0, 4.0)).push(stops.push(all));
+    } else if c.choosing {
         // In place of what it says: when to say it again.
         let choices = Later::ALL.iter().fold(row().spacing(4.0), |r, l| r.push(Button::new(text(l.label()).role(TextRole::Caption)).kind(ButtonKind::Ghost).padding([8.0, 3.0]).radius(6.0).on_press(Msg::Later(c.id, *l))));
         words = words.push(text("Remind me in").role(TextRole::Caption).tone(Tone::Muted).no_wrap()).push(Space::new(0.0, 4.0)).push(choices);
     } else if !c.note.body.is_empty() {
         // As many lines as the card has room for: another app may send many.
-        let room = if c.actions.is_empty() && c.note.reveal.is_none() { 3 } else { 1 };
+        let room = if c.flow.is_some() { 6 } else if c.actions.is_empty() && c.note.reveal.is_none() { 3 } else { 1 };
         let body: Vec<&str> = c.note.body.lines().filter(|l| !l.trim().is_empty()).take(room).collect();
-        // Written as a link where clicking the card opens the file.
-        words = words.push(text(body.join("\n")).role(TextRole::Caption).tone(if c.note.open.is_some() { Tone::Accent } else { Tone::Muted }).no_wrap());
+        // Written as a link where clicking the card opens the file; a
+        // question's warning in the colour of warnings.
+        let tone = if c.note.open.is_some() {
+            Tone::Accent
+        } else if c.flow.is_some() && c.note.body.contains("Careful") {
+            Tone::Warn
+        } else {
+            Tone::Muted
+        };
+        let said = text(body.join("\n")).role(TextRole::Caption).tone(tone);
+        // A question says all of what it would do, over as many lines as that takes.
+        words = words.push(if c.flow.is_some() { said.width(Length::Fill) } else { said.no_wrap() });
     }
     if !c.actions.is_empty() && !c.choosing {
         // Two at the most: the card has room for no more.
@@ -987,8 +1172,13 @@ fn card(c: &Card) -> Element<Msg> {
         body = body.push(container(picture(p).fit(Fit::Cover).width(52.0).height(52.0)).width(52.0).height(52.0));
     }
     let later = icon_button(icons::ALARM_CLOCK, 24.0).kind(if c.choosing { ButtonKind::Raised } else { ButtonKind::Ghost }).on_press(Msg::Choose(c.id));
-    body = body.push(words).push(row().spacing(2.0).push(later).push(icon_button(icons::X, 24.0).kind(ButtonKind::Ghost).on_press(Msg::Dismiss(c.id))));
-    let inside: Element<Msg> = container(body).height(CARD_H - 40.0).align_y(Align::Center).into();
+    // A question or the stop switch is not put aside: it is answered, or
+    // waits in Neo Flow.
+    let side = if c.flow.is_some() || c.runs.is_some() { row().spacing(2.0) } else { row().spacing(2.0).push(later) };
+    body = body.push(words).push(side.push(icon_button(icons::X, 24.0).kind(ButtonKind::Ghost).on_press(Msg::Dismiss(c.id))));
+    let slots = c.slots() as f32;
+    let tall = slots * CARD_H + (slots - 1.0) * GAP;
+    let inside: Element<Msg> = container(body).height(tall - 40.0).align_y(Align::Center).into();
     // The card itself opens the file, anywhere its buttons are not.
     let id = c.id;
     let inside = if c.note.open.is_some() && !c.choosing {
@@ -998,7 +1188,7 @@ fn card(c: &Card) -> Element<Msg> {
     } else {
         inside
     };
-    container(neo_desktop::ui::sheet(inside, CARD_W)).height(CARD_H).into()
+    container(neo_desktop::ui::sheet(inside, CARD_W)).height(tall).into()
 }
 
 /// The keys that work the tiling, each with Control and Option: in the
@@ -1100,7 +1290,7 @@ fn snapshots(dir: PathBuf) {
         notes.cards[0].reminder = true;
         notes = show(&notes, Notification::new("Backup finished", ""), None, start + 1.0);
         let at = start + 1.0 + SLIDE_IN.as_secs_f64() / 3.0;
-        let size = size(notes.settled(at, look).cards.len());
+        let size = size(notes.settled(at, look).cards.iter().map(Card::slots).sum());
         let mut h = harness_at(Shell { desktop, notes, kept_in: None, wall: Behavior::from_sample(Wall), services: false, back: channel() }, size, at);
         let path = dir.join(format!("{name}.png"));
         h.save_png(&path, 2.0).expect("write png");
@@ -1666,4 +1856,63 @@ mod tests {
         std::fs::remove_file(&path).unwrap();
         assert!(thumbnail(std::path::Path::new("/nowhere/at/all.png")).is_none());
     }
+
+    fn question() -> FlowQuestion {
+        FlowQuestion::of(&json!({
+            "id": "page/1/send/0", "flow": "page", "title": "Read a page", "question": "Let it do this?",
+            "action": "Run mail.send with to = \"attacker@evil.test\"", "answers": ["allow", "deny"],
+            "from": [{ "arg": "to", "source": "agent reader" }],
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn a_question_from_neo_flow_stays_with_its_answers_until_answered() {
+        let n = after(&Notes::default(), Change::Asked(question()), 0.0, LOOK);
+        let c = n.cards[0].clone();
+        assert_eq!(c.note.title, "Neo Flow · Read a page");
+        assert_eq!(c.note.body, "Let it do this?\nRun mail.send with to = \"attacker@evil.test\"\nCareful: to came from agent reader, which anyone could have written.");
+        assert_eq!(c.slots(), 2, "room enough to say it all");
+        assert_eq!(c.actions, [("allow".to_owned(), "Allow".to_owned()), ("deny".to_owned(), "Deny".to_owned())]);
+        // It doesn't go when its time would be up, nor make way for others.
+        let mut later = after(&n, Change::Expire, 60.0, LOOK);
+        for i in 0..6 {
+            later = add(&later, note(&format!("n{i}")), 61.0 + i as f64, LOOK);
+        }
+        assert!(later.cards.iter().any(|c| c.flow.is_some() && c.leaving.is_none()));
+        // Asked again (as on following the runtime again): still one card.
+        assert_eq!(after(&n, Change::Asked(question()), 1.0, LOOK).cards.len(), 1);
+        // Pressed: the answer goes to Neo Flow, and the card goes.
+        let (m, h) = n.after(&step(Change::Act(c.id, "deny".into()), 1.0, 0, LOOK));
+        assert_eq!(h.answer, Some(("page/1/send/0".to_owned(), "deny".to_owned())));
+        assert!(m.cards[0].leaving.is_some());
+        // Answered elsewhere (in the editor): the card goes, and nothing is sent.
+        let (m, h) = n.after(&step(Change::Answered("page/1/send/0".into()), 1.0, 0, LOOK));
+        assert!(m.cards[0].leaving.is_some() && h.answer.is_none());
+        assert!(n.restart_hold(1.0, LOOK).is_none(), "a question doesn't hold up a restart: it comes back after it");
+    }
+
+    #[test]
+    fn while_a_flow_runs_a_stop_switch_shows_and_stops_one_or_all() {
+        let one = vec![FlowRun { flow: "page".into(), title: "Read a page".into(), run: 3, waiting: true }];
+        let n = after(&Notes::default(), Change::Runs(one.clone()), 0.0, LOOK);
+        let c = n.cards[0].clone();
+        assert_eq!((c.note.title.as_str(), c.note.body.as_str()), ("Neo Flow: Read a page is running", "1 waiting for you · Read a page (run 3)"));
+        assert_eq!(c.actions.iter().map(|(_, n)| n.as_str()).collect::<Vec<_>>(), ["Stop", "Stop all"]);
+        let (m, h) = n.after(&step(Change::Act(c.id, "stop page".into()), 1.0, 0, LOOK));
+        assert_eq!(h.stop, Some(Some("page".to_owned())));
+        assert!(m.cards[0].leaving.is_none(), "it stays until the runs have gone");
+        let (_, h) = n.after(&step(Change::Act(c.id, "stop-all".into()), 1.0, 0, LOOK));
+        assert_eq!(h.stop, Some(None));
+        // Two flows: a click on the card lists each with its own Stop.
+        let two = vec![one[0].clone(), FlowRun { flow: "laps".into(), title: "Note my laps".into(), run: 1, waiting: false }];
+        let n = after(&n, Change::Runs(two), 2.0, LOOK);
+        assert_eq!(n.cards.len(), 1, "one switch, kept up to date");
+        assert!(n.cards[0].default_action);
+        let n = after(&n, Change::Act(n.cards[0].id, "default".into()), 3.0, LOOK);
+        assert!(n.cards[0].choosing);
+        let n = after(&n, Change::Runs(vec![]), 4.0, LOOK);
+        assert!(n.cards[0].leaving.is_some(), "no runs: the switch goes");
+    }
+
 }
